@@ -114,40 +114,40 @@ export async function GET(request: Request) {
   try {
     const sql = getSql();
 
-    const udhetimet = await sql`
-      SELECT id, shofer_id, vende
-      FROM udhetimet
-      WHERE id = ${udhetimId}
+    // Read seats and visible requests from the same PostgreSQL snapshot.
+    const rows = await sql`
+      SELECT u.id AS udhetim_id, u.vende,
+             COALESCE(p.roli = 'shofer', false) AS eshte_shoferi,
+             k.id::text AS id, k.udhetar_id, k.statusi
+      FROM public.udhetimet u
+      LEFT JOIN public.profilet p
+        ON p.github_id = u.shofer_id AND p.github_id = ${userId}
+      LEFT JOIN public.kerkesat k
+        ON k.udhetim_id = u.id
+       AND (p.roli = 'shofer' OR k.udhetar_id = ${userId})
+      WHERE u.id = ${udhetimId}
+      ORDER BY k.id
     `;
 
-    if (udhetimet.length === 0) {
+    if (rows.length === 0) {
       return NextResponse.json(
         { error: "Udhetimi nuk ekziston." },
         { status: 404 }
       );
     }
 
-    const udhetimi = udhetimet[0];
-    const eshteShoferi = udhetimi.shofer_id === userId;
-
-    const kerkesat = eshteShoferi
-      ? await sql`
-          SELECT id, udhetim_id, udhetar_id, statusi
-          FROM kerkesat
-          WHERE udhetim_id = ${udhetimId}
-          ORDER BY id
-        `
-      : await sql`
-          SELECT id, udhetim_id, statusi
-          FROM kerkesat
-          WHERE udhetim_id = ${udhetimId}
-            AND udhetar_id = ${userId}
-          ORDER BY id
-        `;
+    const udhetimi = rows[0];
+    const eshteShoferi = udhetimi.eshte_shoferi;
+    const kerkesat = rows
+      .filter((row) => row.id !== null)
+      .map(({ id, udhetim_id, udhetar_id, statusi }) => ({
+        id, udhetim_id, statusi,
+        ...(eshteShoferi ? { udhetar_id } : {}),
+      }));
 
     return NextResponse.json(
       {
-        udhetimId: udhetimi.id,
+        udhetimId: udhetimi.udhetim_id,
         vende: udhetimi.vende,
         eshteShoferi,
         kerkesat,
@@ -169,15 +169,16 @@ export async function GET(request: Request) {
 
 export async function PATCH(request: Request) {
   const session = await getServerSession(authOptions);
+  const driverId = session?.user?.id;
 
-  if (!session?.user?.id) {
+  if (typeof driverId !== "string" || !/^\d+$/.test(driverId)) {
     return NextResponse.json(
       { error: "Duhet te jeni te kycur." },
       { status: 401 }
     );
   }
 
-  let body;
+  let body: unknown;
 
   try {
     body = await request.json();
@@ -188,7 +189,9 @@ export async function PATCH(request: Request) {
     );
   }
 
-  const kerkesaId = body?.kerkesaId;
+  const kerkesaId = body && typeof body === "object" && "kerkesaId" in body
+    ? body.kerkesaId
+    : undefined;
 
   if (
     typeof kerkesaId !== "string" ||
@@ -205,9 +208,9 @@ export async function PATCH(request: Request) {
     const sql = getSql();
 
     const rows = await sql`
-      SELECT prano_kerkesen(
+      SELECT public.prano_kerkesen(
         ${kerkesaId}::bigint,
-        ${session.user.id}::text
+        ${driverId}::text
       ) AS rezultati
     `;
 
@@ -244,6 +247,7 @@ export async function PATCH(request: Request) {
     return NextResponse.json({
       success: true,
       statusi: "pranuar",
+      tashmePranuar: rezultati === "tashme_pranuar",
     });
   } catch {
     return NextResponse.json(
