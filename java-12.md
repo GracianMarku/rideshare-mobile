@@ -1,82 +1,212 @@
-﻿# RideShare — Java 12 · Pranimi i sigurt i kërkesave
+﻿# RideShare — Java 12: Pranimi i sigurt i kërkesave
 
 ## Ndryshimet ndaj javëve 10 dhe 11
 
-Kam ruajtur `PATCH /api/kerkesat`, funksionin `public.prano_kerkesen(bigint, text)`, njoftimet dhe rifreskimin çdo 5 sekonda. Funksioni i javës 11 bllokonte kërkesën dhe zbriste një vend me kusht. Migrimi `java-12.sql` kontrollon edhe rolin në profil dhe bllokon udhëtimin që në kontrollin e pronësisë. Tani përgjigjja dallon edhe përsëritjen. GET lexon vendet dhe kërkesat e dukshme në një komandë, që një pranim mes dy leximeve të mos japë gjendje kontradiktore.
+Në Java 12 është përmirësuar procesi i pranimit të kërkesave për udhëtim, duke ruajtur funksionalitetin ekzistues të javëve 10 dhe 11.
 
-## Rasti 1 — Sesioni dhe pronësia
+Janë ruajtur:
+- `PATCH /api/kerkesat`
+- Funksioni PostgreSQL `public.prano_kerkesen(bigint, text)`
+- Sistemi ekzistues i njoftimeve.
+- Rifreskimi automatik i të dhënave çdo 5 sekonda.
 
-Fshehja e butonit te `aplikacioni/src/components/GjendjaUdhetimit.tsx` ndihmon përdoruesin, por kushdo mund të dërgojë PATCH nga Console. Te `aplikacioni/src/app/api/kerkesat/route.ts`, serveri merr sesionin me `getServerSession(authOptions)`. Konfigurimi në `aplikacioni/src/lib/auth.ts` e merr ID-në nga `token.sub`. Pa një ID të vlefshme GitHub përgjigjja është 401.
+Funksioni i javës 11 tashmë përdorte bllokimin e rreshtave dhe zbritjen e vendeve me kusht. Në Java 12 janë shtuar kontrolle për sesionin, pronësinë e udhëtimit dhe rolin e shoferit.
 
-Nga JSON përdoret vetëm `kerkesaId`, varg shifrash që përfaqëson një BIGINT pozitiv pa zero në fillim. JSON i dëmtuar ose ID e pavlefshme kthen 400. SQL merr si parametra vetëm këtë ID dhe ID-në e sesionit. Baza kontrollon që `udhetimet.shofer_id` përputhet me sesionin dhe që `profilet.roli = 'shofer'`. Bllokimi FOR SHARE mbron rolin gjatë vendimit. Për kërkesë të panjohur ose pa leje përgjigjja është e njëjta 403, që të mos zbulohet ekzistenca e kërkesës.
+Gjithashtu është shtuar trajtimi i pranimit të përsëritur dhe është përmirësuar leximi i të dhënave për të shmangur gjendjet kontradiktore gjatë përditësimeve.
 
-## Rasti 2 — Pranimi vetëm një herë
+## Rasti 1 — Verifikimi i sesionit dhe pronësisë
 
-Klienti HTTP `neon()` në `aplikacioni/src/lib/db.ts` ekzekuton një SELECT të parametrizuar. Thirrja e funksionit PL/pgSQL kryhet brenda transaksionit të komandës. Bllokimi i rreshtit të kërkesës mbron kontrollin e statusit. Vetëm `ne_pritje` mund të kalojë në `pranuar`. Nëse zbritet një vend por ndryshimi i statusit dështon, funksioni ngre gabim. Një gabim në transaksion anulon edhe zbritjen edhe ndryshimin e statusit. API kthen 500 pa detaje të brendshme.
+Në komponentin `aplikacioni/src/components/GjendjaUdhetimit.tsx`, butoni për pranimin e kërkesave shfaqet vetëm për shoferin. Megjithatë, ky kontroll në frontend nuk mjafton, sepse kërkesa mund të dërgohet drejtpërdrejt nga Browser Console.
 
-Pranimi i parë kthen 200 me `tashmePranuar=false`. Përsëritja ruan përgjigjen 200 të javës 10 me `tashmePranuar=true` dhe del para çdo shkrimi. Skema e tanishme lejon vetëm dy statuset e mësipërme. Çdo status tjetër, përfshirë refuzimin ose anulimin nëse shtohen më vonë, do të kthejë 409. Kufizimi unik mbi `(kerkesa_id, lloji)` ruan një njoftim për pranimin.
+Për këtë arsye, në `aplikacioni/src/app/api/kerkesat/route.ts`, serveri përdor `getServerSession(authOptions)` për të verifikuar sesionin e përdoruesit.
 
-## Rasti 3 — Dy kërkesa për vendin e fundit
+ID-ja e përdoruesit merret nga `token.sub`, ndërsa nga JSON pranohet vetëm `kerkesaId`.
 
-`FOR NO KEY UPDATE OF u, k` bllokon udhëtimin dhe kërkesën deri në fund të transaksionit. Edhe kur ID-të e kërkesave ndryshojnë, rreshti i udhëtimit është i përbashkët. Në izolimin standard READ COMMITTED, transaksioni i dytë pret të parin. Fituesi zbret vendet nga 1 në 0, pranon kërkesën dhe njofton udhëtarin. Pas pritjes, kushti `vende > 0` nuk plotësohet. Komanda nuk ndryshon asnjë rresht dhe funksioni del me `nuk_ka_vende` (409). Kërkesa tjetër mbetet në pritje. Skema ka edhe `CHECK (vende >= 0)`.
+Kontrollet përfshijnë:
+- Sesionin dhe ID-në e vlefshme të përdoruesit.
+- ID-në e kërkesës si varg shifrash që përfaqëson një BIGINT pozitiv.
+- Pronësinë e udhëtimit.
+- Rolin `shofer` në profilin e përdoruesit.
 
-GET përdor `private, no-store`. Pas rifreskimit shoferi sheh të dyja kërkesat dhe secili udhëtar sheh vetëm të vetën. Të gjithë duhet të shohin 0 vende.
+SQL përdor parametra për ID-në e kërkesës dhe ID-në e përdoruesit nga sesioni. Në rastet kur kërkesa nuk ekziston ose përdoruesi nuk ka autorizim, API kthen përgjigje 403.
+
+Përgjigjet e pritshme:
+- 401 — Sesion i pavlefshëm ose i munguar.
+- 400 — JSON ose ID e pavlefshme.
+- 403 — Përdoruesi nuk ka autorizim.
+
+## Rasti 2 — Pranimi vetëm një herë (Idempotency)
+
+Pranimi realizohet përmes funksionit PostgreSQL `public.prano_kerkesen(bigint, text)`.
+
+Funksioni përdor bllokimin e rreshtit të kërkesës për të parandaluar ndryshimet e njëkohshme të statusit.
+
+Vetëm kërkesat me status `ne_pritje` mund të pranohen. Nëse kërkesa është pranuar më parë, funksioni kthen rezultatin përkatës pa kryer ndryshime të tjera në databazë.
+
+Pranimi i parë kthen:
+- HTTP 200.
+- `tashmePranuar = false`.
+
+Pranimi i përsëritur kthen:
+- HTTP 200.
+- `tashmePranuar = true`.
+
+Nëse nuk ka vende të lira ose statusi nuk lejon pranimin, API kthen HTTP 409.
+
+Në rast gabimi gjatë transaksionit, ndryshimet anulohen dhe API kthen HTTP 500 pa ekspozuar detaje të brendshme.
+
+Kufizimi unik mbi `(kerkesa_id, lloji)` siguron që njoftimi për të njëjtin lloj ngjarjeje të mos regjistrohet më shumë se një herë.
+
+## Rasti 3 — Dy kërkesa për vendin e fundit (Concurrency)
+
+Një nga problemet kryesore që trajtohet në Java 12 është situata kur dy shoferë ose kërkesa të ndryshme tentojnë të marrin të njëjtin vend të fundit në udhëtim.
+
+Funksioni përdor `FOR NO KEY UPDATE` për të bllokuar rreshtin e udhëtimit dhe kërkesën gjatë transaksionit.
+
+Kur dy kërkesa tentojnë të pranohen njëkohësisht:
+1. Transaksioni i parë merr bllokimin.
+2. Kontrollohet numri i vendeve të lira.
+3. Nëse ka vende, zbritet një vend dhe kërkesa kalon në `pranuar`.
+4. Transaksioni i dytë pret përfundimin e të parit.
+5. Pas lirimit të bllokimit, kontrollohet përsëri numri i vendeve.
+6. Nëse nuk ka më vende, kërkesa e dytë mbetet në `ne_pritje` dhe API kthen HTTP 409.
+
+Kështu parandalohet pranimi i më shumë kërkesave sesa numri i vendeve të disponueshme.
+
+Gjithashtu, kufizimi `CHECK (vende >= 0)` në databazë parandalon vlerat negative.
 
 ## Migrimi dhe përputhshmëria me javën 11
 
-Krahasimi i skedarëve SQL konfirmon se `java-12.sql` ruan emrin e funksionit, parametrat `p_kerkesa_id BIGINT` dhe `p_shofer_id TEXT`, si dhe tipin e kthimit `TEXT`. Skema ekzistuese përmban kolonat e nevojshme dhe kufizimin unik që përdor `ON CONFLICT`. Njoftimi `kerkesa_pranuar` i dërgohet udhëtarit të identifikuar nga kërkesa. Migrimi zëvendëson vetëm funksionin. Përputhshmëria u kontrollua duke lexuar kodin SQL. Migrimi nuk u ekzekutua gjatë këtij verifikimi.
+Migrimi `java-12.sql` ruan:
+- Emrin e funksionit `prano_kerkesen`.
+- Parametrat `p_kerkesa_id BIGINT` dhe `p_shofer_id TEXT`.
+- Tipin e kthimit `TEXT`.
 
-- Në bazën e provës ku është instaluar java 11, ekzekuto vetëm `java-12.sql` në Neon SQL Editor. Mos i ekzekuto përsëri versionet e vjetra të funksionit.
-- Në një bazë prove bosh, rendi është `aplikacioni/schema.sql`, `aplikacioni/schema-java05.sql`, `kerkesat.sql`, `njoftimet.sql`, `java-12.sql`. Përdor vetëm të dhëna fiktive.
+Funksioni përditësohet pa ndryshuar kontratën ekzistuese që përdor API-ja.
+
+Migrimi përdor strukturën ekzistuese të databazës dhe kufizimet e njoftimeve. Njoftimi `kerkesa_pranuar` i dërgohet udhëtarit që ka krijuar kërkesën.
+
+**Kujdes:** Migrimi nuk është ekzekutuar gjatë kontrollit statik të kodit. Duhet të ekzekutohet një herë në databazën përkatëse përpara përdorimit të versionit të ri.
 
 ## Rezultatet e verifikimit
 
-### Testet automatike të ekzekutuara
+### 1. Testet automatike
 
-Në dosjen `aplikacioni`, komanda `npm test` me Node.js 24 përfundoi me **4 teste të kaluara, 0 dështime dhe 0 të anashkaluara**. Skedari `tests/acceptance.test.mjs` thërret funksionet reale të API-së. Skedarët `tests/route.mjs` dhe `tests/session.mjs` mundësojnë izolimin e sesionit. Përgjigjet e transportit HTTP të Neon u simuluan.
+Në dosjen `aplikacioni` u ekzekutua komanda:
 
-| Testi | Rezultati i vëzhguar |
-| --- | --- |
-| Sesioni dhe hyrjet e pavlefshme | Sesioni i munguar ose i pavlefshëm dha 401. JSON i dëmtuar dhe ID-të e pavlefshme dhanë 400. Nuk u dërgua SQL. |
-| Parametrat dhe përgjigjet e PATCH | U dërguan vetëm ID-ja e kërkesës dhe ajo e sesionit. Rezultatet e simuluara të funksionit u kthyen në 200, 403, 409 ose 500 sipas rastit. |
-| Gabimi i lidhjes me bazën | API ktheu 500 me mesazh të përgjithshëm pa zbuluar hollësi të brendshme. |
-| Leximi me GET | ID-të e kërkesave mbetën vargje teksti. Përgjigjja për udhëtarin nuk përmbante fushën `udhetar_id`. |
+`npm test`
 
-### Testet e bazës së të dhënave — të paekzekutuara
+Rezultati:
 
-Paketa e veçantë `tests/postgres.test.mjs` përmban 10 teste integrimi. Ekzekutimi u bllokua nga mungesa e lejes për Docker. Këto teste nuk përfshihen në katër rezultatet e mësipërme. Mbeten të paverifikuara në PostgreSQL autorizimi sipas profilit dhe pronësisë, pranimi i përsëritur, gara për vendin e fundit, njoftimi unik dhe anulimi i ndryshimeve kur dështon ruajtja e njoftimit. Përshkrimet e tre rasteve më sipër shpjegojnë sjelljen e pritur sipas kodit.
+- 4 teste të kaluara.
+- 0 dështime.
+- 0 teste të anashkaluara.
 
-## Provat manuale — ende të paverifikuara
+Testet mbulojnë:
 
-Përdor një bazë Neon të izoluar dhe llogari prove. Nise aplikacionin me `npm run dev` te `aplikacioni`. Hape aplikacionin në sesione të ndara për pronarin, një shofer tjetër dhe dy udhëtarë. Kontrollo rolet dhe pronësinë para provës.
+| Testi | Rezultati |
+|---|---|
+| Sesioni dhe hyrjet e pavlefshme | Kaloi |
+| Parametrat dhe përgjigjet e PATCH | Kaloi |
+| Gabimi i lidhjes me databazën | Kaloi |
+| Leximi i të dhënave me GET | Kaloi |
 
-Për secilin rast shëno ID-të reale të provës, orën, kodet HTTP dhe trupat JSON nga Network, gjendjen para/pas në bazë dhe pamjet pas rifreskimit. Fshih cookies, tokenët dhe të dhënat personale. Sjelljet e përshkruara më sipër janë pritshmëritë.
+Testet e API-së përdorin përgjigje të simuluara të transportit HTTP të Neon. Prandaj, këto rezultate verifikojnë logjikën e API-së, jo ekzekutimin real të transaksioneve në PostgreSQL.
 
-1. Dërgo të njëjtën kërkesë PATCH pa sesion, si udhëtar dhe si shofer tjetër. Provo edhe një ID të pavlefshme. Verifiko që nuk ka ndryshime.
-   - ID dhe gjendja para/pas — [plotëso]
-   - Përgjigjet reale dhe pamjet — [plotëso]
-2. Si pronar, prano një kërkesë në një udhëtim me dy vende dhe ridërgo të njëjtën PATCH. Verifiko vendet dhe numrin e njoftimeve.
-   - ID dhe gjendja para/pas — [plotëso]
-   - Përgjigjet reale dhe pamjet — [plotëso]
-3. Në një udhëtim tjetër me një vend krijo dy kërkesa në pritje. Në Console të shoferit përdor kodin më poshtë me ID-të e provës. Rifresko të tre sesionet. Provo sërish kërkesën në pritje me zero vende.
-   - ID dhe gjendja para/pas — [plotëso]
-   - Përgjigjet reale, njoftimi dhe pamjet nga të tre sesionet — [plotëso]
+### 2. Testet e integrimit PostgreSQL
 
-```js
-await Promise.all(["ID_A", "ID_B"].map(async kerkesaId => {
-  const r = await fetch("/api/kerkesat", {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ kerkesaId })
-  })
-  return { kerkesaId, status: r.status, body: await r.json() }
-}))
-```
+Skedari `tests/postgres.test.mjs` përmban 10 teste integrimi.
 
-### Verifikimi nga kolegu — plotësohet manualisht
+Ekzekutimi nuk u realizua për shkak të mungesës së lejes për Docker.
 
-- Kolegu, data, rasti i përsëritur, rezultati dhe lidhja e provës — [plotëso]
+Për këtë arsye, testet e mëposhtme mbeten të paverifikuara përmes suitës automatike të PostgreSQL:
+- Autorizimi sipas pronësisë dhe rolit.
+- Pranimi i përsëritur.
+- Konkurrenca për vendin e fundit.
+- Uniciteti i njoftimeve.
+- Rollback-u kur dështon ruajtja e njoftimit.
 
-### Ndihma nga AI
+### 3. Testimet manuale — localhost dhe Neon PostgreSQL
 
-AI ndihmoi me kodin, migrimin, testet dhe raportin. Rezultatet e provave reale dhe konfirmimi i kolegut plotësohen pas verifikimit.
+Testimet manuale u realizuan përmes aplikacionit lokal `localhost:3000`, Browser Console dhe Neon SQL Editor.
+
+#### Testi A — Pranimi i kërkesës
+
+U përdor udhëtimi me ID `2` dhe u dërgua një kërkesë PATCH për pranimin e kërkesës me ID `8`.
+
+Përgjigjja e API-së ishte HTTP 200 dhe statusi u ndryshua në `pranuar`.
+
+Gjatë një thirrjeje të mëvonshme të së njëjtës kërkesë, API ktheu:
+
+- HTTP 200.
+- `success: true`.
+- `tashmePranuar: true`.
+
+Kjo konfirmoi sjelljen e pranimit të përsëritur në atë fazë të testimit.
+
+#### Testi B — Dy kërkesa për një vend të lirë
+
+Për testimin e konkurrencës u përdorën dy kërkesa të ndryshme për udhëtimin me ID `2`.
+
+Nga Browser Console u ekzekutua një `Promise.all()` me dy kërkesa PATCH, për ID-të `7` dhe `8`.
+
+Rezultatet reale:
+
+| Kërkesa | HTTP | Rezultati |
+|---|---:|---|
+| #7 | 200 | U pranua |
+| #8 | 409 | Nuk kishte vende të lira |
+
+Kërkesa e dytë nuk u pranua sepse vendi i fundit ishte zënë nga kërkesa e parë.
+
+#### Testi C — Verifikimi përfundimtar në Neon
+
+Pas testimit, gjendja përfundimtare u kontrollua drejtpërdrejt në Neon SQL Editor.
+
+**Tabela `udhetimet`:**
+
+| ID | Vende |
+|---:|---:|
+| 2 | 0 |
+
+**Tabela `kerkesat`:**
+
+| ID | Udhëtari | Statusi |
+|---:|---:|---|
+| 7 | 358843834 | `pranuar` |
+| 8 | 119700257 | `ne_pritje` |
+
+Rezultatet konfirmojnë se:
+- Vetëm një kërkesë u pranua për vendin e fundit.
+- Kërkesa tjetër mbeti në pritje.
+- Numri i vendeve të lira përfundoi në zero.
+- Nuk u krijua numër negativ i vendeve.
+
+Këto rezultate u verifikuan në databazën reale Neon dhe jo përmes një simulimi.
+
+**Shënim mbi kronologjinë:** Testimi i pranimit të kërkesës #8 dhe testi i mëvonshëm i konkurrencës janë kryer në faza të ndryshme. Për gjendjen përfundimtare merret si referencë kontrolli i fundit në Neon.
+
+### 4. Verifikimi i ndërfaqes
+
+Gjatë testimit u kontrolluan edhe ndërfaqet e shoferit dhe udhëtarit.
+
+U verifikua se:
+- Shoferi mund të shohë kërkesat e udhëtarëve.
+- Kërkesa e pranuar shfaqet me statusin përkatës.
+- Udhëtari mund të shohë statusin e kërkesës së tij.
+- Vendet e lira shfaqen si zero pas pranimit të kërkesës së fundit.
+- Rifreskimi automatik përditëson të dhënat në ndërfaqe.
+
+### 5. Verifikimi nga kolegu
+
+- Kolegu: Për t'u plotësuar.
+- Data: Për t'u plotësuar.
+- Rezultati i verifikimit: Për t'u plotësuar.
+
+## Ndihma nga AI
+
+AI është përdorur si ndihmë gjatë analizimit të kodit, përmirësimit të funksionit PostgreSQL, kontrollit të logjikës së API-së dhe përgatitjes së testeve.
+
+Implementimi dhe rezultatet janë kontrolluar përmes testeve automatike, aplikacionit lokal dhe databazës Neon.
+
+Rezultatet që nuk janë ekzekutuar realisht janë shënuar si të paverifikuara.
